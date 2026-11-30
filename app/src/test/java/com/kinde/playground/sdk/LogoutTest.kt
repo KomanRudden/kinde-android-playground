@@ -424,4 +424,88 @@ class LogoutTest : SdkTestBase() {
         assertEquals("kept for a retry", listOf(second.refresh), pendingTokens())
         assertEquals("the next launch can find it", setOf(kinde.domain), list.disk)
     }
+
+    private val nextLoginToken = "access-token-of-the-next-login"
+
+    /**
+     * Gives the shared API client the next login's access token and keeps it there, so a
+     * revocation sent at any later moment would carry it. Set directly: login(domain = …)
+     * rejects a host with a port, so a test can't sign in to a second local domain.
+     */
+    private fun pinNextLoginToken() {
+        val api = KindeClient::class.java.getDeclaredField("apiClient").apply { isAccessible = true }
+            .get(client()) as au.kinde.sdk.infrastructure.ApiClient
+        api.setBearerToken(nextLoginToken)
+        val auths = au.kinde.sdk.infrastructure.ApiClient::class.java.getDeclaredField("apiAuthorizations")
+            .apply { isAccessible = true }.get(api) as MutableMap<*, *>
+        assertEquals("the shared bearer token", 1, auths.size)
+        auths.clear()
+    }
+
+    private fun assertRevokedWithoutBearer(refresh: String) {
+        assertTrue("requests: ${kinde.paths()}", awaitCondition { kinde.revokeRequests().isNotEmpty() })
+        val request = kinde.revokeRequests().single()
+        assertEquals(refresh, kinde.form(request)["token"])
+        assertEquals(kinde.clientId, kinde.form(request)["client_id"])
+        assertNull("no access token sent", request.getHeader("Authorization"))
+    }
+
+    @Test
+    fun `a revocation that had to wait doesn't send the next login's access token`() {
+        FakeKinde().use { other ->
+            // Another domain's revocation is still in flight, so the logout's has to wait for it.
+            val gate = java.util.concurrent.CountDownLatch(1)
+            other.overrides["/oauth2/revoke"] = {
+                gate.await(8, java.util.concurrent.TimeUnit.SECONDS)
+                okhttp3.mockwebserver.MockResponse().setResponseCode(200)
+            }
+            Store(context, other.domain).savePendingRevocations(
+                """[{"token":"${other.issue().refresh}","client_id":"${other.clientId}"}]"""
+            )
+            context.getSharedPreferences("kinde_pending_revocation_domains", android.content.Context.MODE_PRIVATE)
+                .edit().putStringSet("domains", setOf(other.domain)).commit()
+            try {
+                val issued = seedSession()
+                val f = facade()
+                assertTrue(awaitCondition { other.revokeRequests().isNotEmpty() })
+                deliverResult(f, startLogout(f), Activity.RESULT_OK, Intent())
+                assertTrue(awaitCondition { listener.logoutCount == 1 })
+                assertTrue("still waiting", kinde.revokeRequests().isEmpty())
+
+                pinNextLoginToken()
+                gate.countDown()
+
+                assertRevokedWithoutBearer(issued.refresh)
+            } finally {
+                gate.countDown()
+            }
+        }
+    }
+
+    @Test
+    fun `a revocation sent without being saved doesn't send the next login's access token`() {
+        val issued = seedSession()
+        val f = facade()
+        hookPendingWrites { false }
+        val started = startLogout(f)
+        pinNextLoginToken()
+
+        deliverResult(f, started, Activity.RESULT_OK, Intent())
+
+        assertRevokedWithoutBearer(issued.refresh)
+    }
+
+    @Test
+    fun `a revocation retried when the SDK returns to its domain doesn't send an access token`() {
+        val refresh = kinde.issue().refresh
+        client()
+        pinNextLoginToken()
+        store().savePendingRevocations("""[{"token":"$refresh","client_id":"${kinde.clientId}"}]""")
+
+        // What startup and a switch back to this domain both call.
+        KindeClient::class.java.getDeclaredMethod("initializeStoreData").apply { isAccessible = true }.invoke(client())
+
+        assertRevokedWithoutBearer(refresh)
+        assertTrue(awaitCondition { store().getPendingRevocations() == null })
+    }
 }
