@@ -2,6 +2,8 @@ package com.kinde.playground.sdk
 
 import android.app.Activity
 import android.content.Intent
+import android.content.SharedPreferences
+import au.kinde.sdk.KindeClient
 import au.kinde.sdk.model.TokenType
 import au.kinde.sdk.store.Store
 import org.junit.Assert.assertEquals
@@ -308,5 +310,62 @@ class LogoutTest : SdkTestBase() {
             assertEquals("kept for later launches", setOf(other.domain), index.getStringSet("domains", null))
             assertEquals("record left untouched", "bm90IGVuY3J5cHRlZA==", prefs.getString("pending_revocation", null))
         }
+    }
+
+    /** Wraps the client's own preferences: [onPendingCommit] decides what commit() of the pending record does. */
+    private fun hookPendingWrites(onPendingCommit: (write: () -> Boolean) -> Boolean) {
+        val clientStore = KindeClient::class.java.getDeclaredField("store").apply { isAccessible = true }.get(client())
+        val field = Store::class.java.getDeclaredField("authPrefs").apply { isAccessible = true }
+        val real = field.get(clientStore) as SharedPreferences
+        field.set(clientStore, object : SharedPreferences by real {
+            override fun edit(): SharedPreferences.Editor {
+                val editor = real.edit()
+                return object : SharedPreferences.Editor by editor {
+                    var pending = false
+                    override fun putString(key: String?, value: String?) = apply {
+                        pending = pending || key == "pending_revocation"
+                        editor.putString(key, value)
+                    }
+                    override fun remove(key: String?) = apply {
+                        pending = pending || key == "pending_revocation"
+                        editor.remove(key)
+                    }
+                    override fun commit() = if (pending) onPendingCommit { editor.commit() } else editor.commit()
+                }
+            }
+        })
+    }
+
+    @Test
+    fun `a revocation that can't be saved is still sent once`() {
+        val issued = seedSession()
+        val f = facade()
+        // commit() reports a failed write, as it does when the disk is full.
+        hookPendingWrites { false }
+
+        deliverResult(f, startLogout(f), Activity.RESULT_OK, Intent())
+
+        assertTrue(awaitCondition { listener.logoutCount == 1 })
+        assertTrue("requests: ${kinde.paths()}", awaitCondition { kinde.revokeRequests().isNotEmpty() })
+        assertEquals(issued.refresh, kinde.form(kinde.revokeRequests().single())["token"])
+    }
+
+    @Test
+    fun `the domain is on the startup list whenever its record is in storage`() {
+        seedSession()
+        val f = facade()
+        val index = context.getSharedPreferences("kinde_pending_revocation_domains", android.content.Context.MODE_PRIVATE)
+        // Whether the domain is listed at each write of the record: first saving it, then clearing it.
+        val listed = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        hookPendingWrites { write ->
+            listed += kinde.domain in index.getStringSet("domains", emptySet()).orEmpty()
+            write()
+        }
+
+        deliverResult(f, startLogout(f), Activity.RESULT_OK, Intent())
+
+        assertTrue("record writes: $listed", awaitCondition { listed.size == 2 })
+        assertEquals(listOf(true, true), listed.toList())
+        assertTrue("unlisted once cleared", awaitCondition { index.getStringSet("domains", emptySet()).orEmpty().isEmpty() })
     }
 }
