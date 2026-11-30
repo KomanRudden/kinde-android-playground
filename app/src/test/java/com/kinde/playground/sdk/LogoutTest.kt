@@ -508,4 +508,38 @@ class LogoutTest : SdkTestBase() {
         assertRevokedWithoutBearer(refresh)
         assertTrue(awaitCondition { store().getPendingRevocations() == null })
     }
+
+    @Test
+    fun `a record that can't be read after one token is revoked keeps the tokens still waiting`() {
+        val (first, second) = kinde.issue().refresh to kinde.issue().refresh
+        val clientStore = KindeClient::class.java.getDeclaredField("store").apply { isAccessible = true }.get(client())
+        val field = Store::class.java.getDeclaredField("authPrefs").apply { isAccessible = true }
+        val real = field.get(clientStore) as SharedPreferences
+        val failNextRead = java.util.concurrent.atomic.AtomicBoolean(false)
+        field.set(clientStore, object : SharedPreferences by real {
+            override fun getString(key: String?, defValue: String?) =
+                if (key == "pending_revocation" && failNextRead.getAndSet(false)) "bm90IGVuY3J5cHRlZA==" else real.getString(key, defValue)
+        })
+        // The first token is revoked, then the record can't be read once; the second has to be retried.
+        kinde.overrides["/oauth2/revoke"] = { request ->
+            val sent = kinde.form(request)["token"]
+            if (sent == first) failNextRead.set(true)
+            okhttp3.mockwebserver.MockResponse().setResponseCode(if (sent == first) 200 else 503)
+        }
+        store().savePendingRevocations(
+            """[{"token":"$first","client_id":"${kinde.clientId}"},{"token":"$second","client_id":"${kinde.clientId}"}]"""
+        )
+        KindeClient::class.java.getDeclaredMethod("initializeStoreData").apply { isAccessible = true }.invoke(client())
+        assertTrue(awaitCondition { kinde.revokeRequests().size == 2 })
+        idle()
+        assertFalse("the failed read happened", failNextRead.get())
+        assertTrue("waiting: ${pendingTokens()}", second in pendingTokens())
+
+        kinde.overrides.remove("/oauth2/revoke")
+        resetKindeClient()
+        client()
+
+        assertTrue("sent on the next launch", awaitCondition { store().getPendingRevocations() == null })
+        assertFalse(second in kinde.validRefreshTokens)
+    }
 }
