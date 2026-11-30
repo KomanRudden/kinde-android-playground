@@ -368,4 +368,60 @@ class LogoutTest : SdkTestBase() {
         assertEquals(listOf(true, true), listed.toList())
         assertTrue("unlisted once cleared", awaitCondition { index.getStringSet("domains", emptySet()).orEmpty().isEmpty() })
     }
+
+    /** The startup list as Android keeps it: a failed commit() still changes memory, but not the disk. */
+    private inner class StartupList {
+        private val real = context.getSharedPreferences("kinde_pending_revocation_domains", android.content.Context.MODE_PRIVATE)
+        @Volatile var failWrites = false
+        @Volatile var memory = emptySet<String>()
+        @Volatile var disk = emptySet<String>()
+
+        /** Makes the current client use this list. */
+        fun install() {
+            val prefs = object : SharedPreferences by real {
+                override fun getStringSet(key: String?, defValues: MutableSet<String>?) = memory.toMutableSet()
+                override fun edit(): SharedPreferences.Editor {
+                    val editor = real.edit()
+                    var written = memory
+                    return object : SharedPreferences.Editor by editor {
+                        override fun putStringSet(key: String?, values: MutableSet<String>?) = apply { written = values.orEmpty().toSet() }
+                        override fun commit(): Boolean {
+                            memory = written
+                            if (failWrites) return false
+                            disk = written
+                            return true
+                        }
+                    }
+                }
+            }
+            KindeClient::class.java.getDeclaredField("revocationDomainPrefs\$delegate").apply { isAccessible = true }
+                .set(client(), lazyOf<SharedPreferences>(prefs))
+        }
+    }
+
+    @Test
+    fun `a domain whose first listing didn't reach storage is listed by the next logout`() {
+        kinde.overrides["/oauth2/revoke"] = { okhttp3.mockwebserver.MockResponse().setResponseCode(503) }
+        val list = StartupList()
+        val first = seedSession()
+        val f1 = facade()
+        list.install()
+        list.failWrites = true
+        deliverResult(f1, startLogout(f1), Activity.RESULT_OK, Intent())
+        assertTrue(awaitCondition { kinde.revokeRequests().any { kinde.form(it)["token"] == first.refresh } })
+        idle()
+        assertEquals("listed in memory only", setOf(kinde.domain) to emptySet<String>(), list.memory to list.disk)
+
+        list.failWrites = false
+        val second = seedSession()
+        resetKindeClient()
+        val f2 = facade()
+        list.install()
+        deliverResult(f2, startLogout(f2), Activity.RESULT_OK, Intent())
+        assertTrue(awaitCondition { kinde.revokeRequests().any { kinde.form(it)["token"] == second.refresh } })
+        idle()
+
+        assertEquals("kept for a retry", listOf(second.refresh), pendingTokens())
+        assertEquals("the next launch can find it", setOf(kinde.domain), list.disk)
+    }
 }
