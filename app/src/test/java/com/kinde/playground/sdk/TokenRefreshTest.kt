@@ -201,4 +201,39 @@ class TokenRefreshTest : SdkTestBase() {
         org.junit.Assert.assertNull(client().getRefreshToken())
         org.junit.Assert.assertNull("no session saved", store().getState())
     }
+
+    @Test
+    fun `a late failure of an old session's refresh doesn't sign out the new session`() {
+        seedSession()
+        installFakeBrowser()
+        val f = facade()
+        val arrived = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        // Kinde rejects the old session's refresh only after the user has signed out and in again.
+        kinde.overrides["/oauth2/token"] = {
+            kinde.overrides.remove("/oauth2/token")
+            arrived.countDown()
+            release.await(20, java.util.concurrent.TimeUnit.SECONDS)
+            okhttp3.mockwebserver.MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""{"error":"invalid_grant"}""")
+        }
+        val refresh = Thread { client().refreshToken() }
+        refresh.start()
+        assertTrue(arrived.await(10, java.util.concurrent.TimeUnit.SECONDS))
+
+        f.sdk.logout()
+        deliverResult(f, awaitStartedForResult(f.activity)!!, android.app.Activity.RESULT_OK, android.content.Intent())
+        assertTrue(awaitCondition { listener.logoutCount == 1 })
+        f.sdk.login(type = au.kinde.sdk.GrantType.PKCE)
+        deliverAuthorizationCode(f, awaitStartedForResult(f.activity)!!)
+        assertTrue("signed in again", awaitCondition { client().isAuthenticated() })
+        val newSession = client().getRefreshToken()
+
+        release.countDown()
+        refresh.join(10_000)
+
+        org.junit.Assert.assertNull("no end-session page opened", awaitStartedForResult(f.activity, timeoutMs = 1_500))
+        assertTrue(client().isAuthenticated())
+        assertEquals(newSession, client().getRefreshToken())
+    }
 }

@@ -192,6 +192,20 @@ class SessionRestoreTest : SdkTestBase() {
     }
 
     @Test
+    fun `a key cache that can't be decrypted is fetched again instead of crashing`() {
+        val issued = seedSession()
+        val prefs = au.kinde.sdk.store.Store::class.java.getDeclaredField("authPrefs").apply { isAccessible = true }
+            .get(store()) as android.content.SharedPreferences
+        prefs.edit().putString("keys", "bm90IGVuY3J5cHRlZA==").commit()
+
+        val started = runCatching { facade() }
+
+        assertTrue("startup threw ${started.exceptionOrNull()}", started.isSuccess)
+        assertTrue(awaitCondition { listener.tokens.any { it.token == issued.access } })
+        assertTrue(client().isAuthenticated())
+    }
+
+    @Test
     @KnownIssue("With a saved session but no cached keys, a failed JWKS fetch (HTTP 503) leaves the listener with no event at all: no onNewToken, onLogout or onException")
     fun `offline launch with an unverifiable session tells the listener something definite`() {
         seedSession(keysJson = null)
