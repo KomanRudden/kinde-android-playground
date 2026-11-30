@@ -109,4 +109,22 @@ class LogoutTest : SdkTestBase() {
 
         assertTrue("requests: ${kinde.paths()}", kinde.paths().any { it.contains("revoke") })
     }
+
+    @Test
+    fun `a listener that throws from onLogout doesn't keep the logout from the others`() {
+        seedSession()
+        facade(object : au.kinde.sdk.SDKListener by RecordingListener() {
+            override fun onLogout() = throw IllegalStateException("bug in the app's listener")
+        })
+        val f = facade()
+
+        val started = startLogout(f)
+        runCatching {
+            deliverResult(f, started, Activity.RESULT_OK, Intent())
+            idle()
+        }
+
+        assertEquals(1, listener.logoutCount)
+        assertFalse(client().isAuthenticated())
+    }
 }

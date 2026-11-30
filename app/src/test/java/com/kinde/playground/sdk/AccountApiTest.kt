@@ -403,6 +403,44 @@ class AccountApiTest : SdkTestBase() {
     }
 
     @Test
+    fun `a listener that throws from onNewToken doesn't keep the token from the others`() {
+        val old = seedSession()
+        val bug = IllegalStateException("bug in the app's listener")
+        var armed = false
+        facade(object : au.kinde.sdk.SDKListener by RecordingListener() {
+            override fun onNewToken(token: String) { if (armed) throw bug }
+        })
+        val later = RecordingListener()
+        facade(later)
+        val replayed = later.tokens.size
+        armed = true
+        kinde.rejectStatus = 401
+        kinde.validAccessTokens.remove(old.access)
+
+        val call = runCatching { onBackground { client().getUser() } }
+
+        assertEquals(listOf(client().getToken(TokenType.ACCESS_TOKEN)), later.tokens.drop(replayed).map { it.token })
+        assertEquals("the app's bug still surfaces", bug, call.exceptionOrNull())
+    }
+
+    @Test
+    fun `a listener that throws from onException doesn't keep the error from the others`() {
+        seedSession()
+        val bug = IllegalStateException("bug in the app's listener")
+        facade(object : au.kinde.sdk.SDKListener by RecordingListener() {
+            override fun onException(exception: Exception) = throw bug
+        })
+        val later = RecordingListener()
+        facade(later)
+        kinde.overrides["/oauth2/user_profile"] = { MockResponse().setResponseCode(500) }
+
+        val call = runCatching { onBackground { client().getUser() } }
+
+        assertEquals(1, later.exceptions.size)
+        assertEquals("the app's bug still surfaces", bug, call.exceptionOrNull())
+    }
+
+    @Test
     fun `a listener that throws the same exception twice doesn't stop later tokens`() {
         val old = seedSession()
         val sameException = IllegalStateException("one shared instance")
