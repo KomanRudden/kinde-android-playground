@@ -370,9 +370,69 @@ class AccountApiTest : SdkTestBase() {
 
         runCatching { onBackground { client().getUser() } }
 
-        // The app's call, the listener's call for that token (announced once), and the
-        // listener's call for the announced token, which stops there.
-        assertTrue("token requests: ${kinde.tokenRequests().size}", kinde.tokenRequests().size <= 3)
+        // The app's call refreshes, and so does the listener's call for that token. The
+        // listener's call for the second token fails without refreshing.
+        assertEquals(2, kinde.tokenRequests().size)
+    }
+
+    @Test
+    fun `every listener ends on the session's token when refreshing stops`() {
+        val old = seedSession()
+        var armed = false
+        var callbacks = 0
+        facade(object : au.kinde.sdk.SDKListener by RecordingListener() {
+            override fun onNewToken(token: String) {
+                if (!armed || ++callbacks > 10) return
+                runCatching { client().getUser() }
+            }
+        })
+        val later = RecordingListener()
+        facade(later)
+        val replayed = later.tokens.size
+        armed = true
+        kinde.overrides["/oauth2/user_profile"] = {
+            MockResponse().setResponseCode(401).setHeader("Content-Type", "application/json")
+                .setBody("""[{"Code":"TOKEN_ERROR","Message":"Missing or invalid token"}]""")
+        }
+        kinde.validAccessTokens.remove(old.access)
+
+        runCatching { onBackground { client().getUser() } }
+
+        val heard = later.tokens.drop(replayed).map { it.token }
+        assertEquals(client().getToken(TokenType.ACCESS_TOKEN), heard.lastOrNull())
+    }
+
+    @Test
+    fun `a listener that throws the same exception twice doesn't stop later tokens`() {
+        val old = seedSession()
+        val sameException = IllegalStateException("one shared instance")
+        var armed = false
+        var callbacks = 0
+        facade(object : au.kinde.sdk.SDKListener by RecordingListener() {
+            override fun onNewToken(token: String) {
+                if (!armed) return
+                if (++callbacks == 1) {
+                    // Queues a second token behind this one, so one delivery round throws twice.
+                    kinde.validAccessTokens.clear()
+                    client().getUser()
+                }
+                if (callbacks <= 2) throw sameException
+            }
+        })
+        val later = RecordingListener()
+        armed = true
+        kinde.rejectStatus = 401
+        kinde.validAccessTokens.remove(old.access)
+        runCatching { onBackground { client().getUser() } }
+        assertEquals(2, callbacks)
+
+        facade(later)
+        val replayed = later.tokens.size
+        kinde.validAccessTokens.clear()
+        onBackground { client().getUser() }
+
+        val heard = later.tokens.drop(replayed).map { it.token }
+        assertEquals("heard: ${heard.size}", client().getToken(TokenType.ACCESS_TOKEN), heard.lastOrNull())
     }
 
     @Test
