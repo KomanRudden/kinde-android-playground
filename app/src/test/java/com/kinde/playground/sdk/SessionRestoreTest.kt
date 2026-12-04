@@ -139,6 +139,28 @@ class SessionRestoreTest : SdkTestBase() {
     }
 
     @Test
+    fun `with several audiences configured, a token for all of them is authenticated`() {
+        resetKindeClient()
+        installMetaData(kinde.domain, kinde.clientId, audience = "https://api.example.com https://billing.example.com")
+        seedSession(issued = kinde.issue(kinde.claims(extra = mapOf("aud" to listOf("https://api.example.com", "https://billing.example.com")))))
+
+        facade()
+
+        assertTrue(client().isAuthenticated())
+    }
+
+    @Test
+    fun `with several audiences configured, a token missing one of them is not authenticated`() {
+        resetKindeClient()
+        installMetaData(kinde.domain, kinde.clientId, audience = "https://api.example.com https://billing.example.com")
+        seedSession(issued = kinde.issue(kinde.claims(extra = mapOf("aud" to listOf("https://api.example.com")))))
+
+        facade()
+
+        assertFalse(client().isAuthenticated())
+    }
+
+    @Test
     @KnownIssue("Signature check uses the first JWKS key and ignores the token's kid, so key rotation (two keys published) signs users out")
     fun `token signed by the second published key is authenticated`() {
         val next = FakeKinde.SigningKey("key-2")
